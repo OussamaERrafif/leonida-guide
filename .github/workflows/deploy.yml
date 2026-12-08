@@ -1,0 +1,81 @@
+# CI/CD for GitHub Pages.
+# - Pull requests: typecheck + build only (nothing is published).
+# - Push to main, daily schedule, manual run: sync fresh data, build, publish to https://<user>.github.io/<repo>/
+#
+# One-time setup: repo Settings → Pages → Build and deployment → Source: "GitHub Actions".
+# Optional ads: Settings → Secrets and variables → Actions → Variables:
+#   ADSENSE_CLIENT = ca-pub-XXXXXXXXXXXXXXXX   ADSENSE_SLOT = 1234567890
+name: Deploy
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  schedule:
+    - cron: '17 5 * * *'   # daily: new locations from the source show up by themselves
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages-${{ github.event_name == 'pull_request' && github.ref || 'deploy' }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Sync data (with wildlife mirror)
+        # if the source is briefly down, still ship: the app then reads the source live in the browser
+        run: npm run sync:wildlife || npm run sync || echo "::warning::Data sync failed, building in live-data mode"
+        timeout-minutes: 10
+
+      - name: Build
+        run: npx vite build
+        env:
+          VITE_ADSENSE_CLIENT: ${{ vars.ADSENSE_CLIENT }}
+          VITE_ADSENSE_SLOT: ${{ vars.ADSENSE_SLOT }}
+
+      - name: Pages extras
+        env:
+          CLIENT: ${{ vars.ADSENSE_CLIENT }}
+        run: |
+          touch dist/.nojekyll
+          if [ -n "$CLIENT" ]; then
+            echo "google.com, ${CLIENT#ca-}, DIRECT, f08c47fec0942fa0" > dist/ads.txt
+          fi
+
+      - if: github.event_name != 'pull_request'
+        uses: actions/configure-pages@v5
+
+      - if: github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+
+  deploy:
+    if: github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
